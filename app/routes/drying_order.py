@@ -10,6 +10,15 @@ from app.routes.account import (
     _atomic_deduct_deposit, _atomic_add_outstanding, _atomic_reduce_outstanding,
     _atomic_add_deposit
 )
+from app.billing.order_pricing import (
+    resolve_pricing_tier,
+    match_customer_agreement,
+    calculate_unit_price,
+    process_fee_items,
+    calculate_weight_loss,
+    build_order_pricing_result,
+    FeeItemInput,
+)
 
 drying_order_bp = Blueprint('drying_order', __name__)
 
@@ -25,110 +34,35 @@ def _generate_order_no():
     return f'DH{today}{seq:04d}'
 
 
-def _resolve_tier(moisture):
-    tier = PricingTier.query.filter(
-        PricingTier.is_active == True,
-        PricingTier.moisture_min <= moisture,
-        PricingTier.moisture_max >= moisture,
-    ).order_by(PricingTier.moisture_min.desc()).first()
-    return tier
+def _fees_data_to_inputs(fees_data):
+    inputs = []
+    for fd in fees_data:
+        inputs.append(FeeItemInput(
+            fee_template_id=fd.get('fee_template_id'),
+            fee_code=fd.get('fee_code'),
+            fee_name=fd.get('fee_name'),
+            charge_type=fd.get('charge_type'),
+            unit_price=fd.get('unit_price'),
+            quantity=fd.get('quantity'),
+            remark=fd.get('remark'),
+        ))
+    return inputs
 
 
-def _match_agreement(customer_id, net_weight):
-    today = datetime.utcnow().date()
-    query = CustomerAgreement.query.filter(
-        CustomerAgreement.customer_id == customer_id,
-        CustomerAgreement.is_active == True,
-        CustomerAgreement.effective_date <= today,
-        (CustomerAgreement.expiry_date == None) | (CustomerAgreement.expiry_date >= today)
-    )
-    agreements = query.order_by(CustomerAgreement.created_at.desc()).all()
-
-    for ag in agreements:
-        if net_weight is not None:
-            if ag.min_quantity and net_weight < ag.min_quantity:
-                continue
-            if ag.max_quantity and net_weight > ag.max_quantity:
-                continue
-        if ag.agreement_type == CustomerAgreement.TYPE_DISCOUNT:
-            if not ag.discount_rate or ag.discount_rate <= 0 or ag.discount_rate > 1:
-                continue
-        elif ag.agreement_type == CustomerAgreement.TYPE_FLAT:
-            if not ag.flat_price_per_jin or ag.flat_price_per_jin <= 0:
-                continue
-        else:
-            continue
-        return ag
-    return None
-
-
-def _calculate_price(customer_id, net_weight, moisture, force_tier=False):
-    tier = _resolve_tier(moisture)
-    if not tier:
-        return None, None, None, 0.0, 0.0
-
-    standard_price = tier.price_per_jin
-    agreement = None
-    price_per_jin = standard_price
-
-    if not force_tier:
-        agreement = _match_agreement(customer_id, net_weight)
-        if agreement:
-            if agreement.agreement_type == CustomerAgreement.TYPE_DISCOUNT:
-                price_per_jin = round(standard_price * agreement.discount_rate, 4)
-            elif agreement.agreement_type == CustomerAgreement.TYPE_FLAT:
-                price_per_jin = agreement.flat_price_per_jin
-
-    discount_per_jin = round(standard_price - price_per_jin, 4)
-    weight = net_weight if net_weight and net_weight > 0 else 0.0
-    discount_amount = round(discount_per_jin * weight, 2)
-    return tier, agreement, price_per_jin, discount_amount, discount_per_jin
-
-
-def _process_fees(order, fees_data, net_weight):
-    misc_fee = 0.0
-    for fee_data in fees_data:
-        template = None
-        if 'fee_template_id' in fee_data and fee_data['fee_template_id']:
-            template = FeeTemplate.query.get(fee_data['fee_template_id'])
-
-        fee_code = fee_data.get('fee_code')
-        fee_name = fee_data.get('fee_name')
-        charge_type = fee_data.get('charge_type')
-        unit_price = fee_data.get('unit_price')
-        quantity = fee_data.get('quantity')
-
-        if template:
-            fee_code = fee_code or template.code
-            fee_name = fee_name or template.name
-            charge_type = charge_type or template.charge_type
-            unit_price = unit_price if unit_price is not None else template.default_amount
-
-        if charge_type == FeeTemplate.CHARGE_TYPE_PER_UNIT:
-            quantity = quantity if quantity is not None else net_weight
-        else:
-            quantity = quantity if quantity is not None else 1.0
-
-        if not fee_code or not fee_name or unit_price is None:
-            continue
-
-        subtotal = round(unit_price * quantity, 2)
-        misc_fee = round(misc_fee + subtotal, 2)
-
+def _persist_fee_items(order, fee_items):
+    for fi in fee_items:
         fee = OrderFee(
             order_id=order.id,
-            fee_template_id=template.id if template else None,
-            fee_code=fee_code,
-            fee_name=fee_name,
-            charge_type=charge_type or FeeTemplate.CHARGE_TYPE_FLAT,
-            unit_price=unit_price,
-            quantity=quantity,
-            subtotal=subtotal,
-            remark=fee_data.get('remark'),
+            fee_template_id=fi.fee_template_id,
+            fee_code=fi.fee_code,
+            fee_name=fi.fee_name,
+            charge_type=fi.charge_type,
+            unit_price=fi.unit_price,
+            quantity=fi.quantity,
+            subtotal=fi.subtotal,
+            remark=fi.remark,
         )
         db.session.add(fee)
-
-    return misc_fee
 
 
 @drying_order_bp.route('/', methods=['GET'])
@@ -167,22 +101,23 @@ def preview_price():
     if customer_id:
         Customer.query.get_or_404(customer_id)
 
-    tier, agreement, price_per_jin, discount_amount, discount_per_jin = _calculate_price(
-        customer_id, net_weight or 0, moisture, force_tier
+    pricing_result = build_order_pricing_result(
+        customer_id=customer_id,
+        in_moisture=moisture,
+        net_weight=net_weight or 0,
+        force_tier=force_tier,
     )
-    if not tier:
+    if not pricing_result.pricing_tier:
         return jsonify({'error': f'含水量 {moisture}% 无匹配收费档位'}), 404
 
-    drying_fee = round(price_per_jin * (net_weight or 0), 2) if net_weight else None
-
     return jsonify({
-        'pricing_tier': tier.to_dict(),
-        'agreement': agreement.to_dict() if agreement else None,
-        'standard_price_per_jin': tier.price_per_jin,
-        'price_per_jin': price_per_jin,
-        'discount_per_jin': discount_per_jin,
-        'discount_amount': discount_amount,
-        'drying_fee': drying_fee,
+        'pricing_tier': pricing_result.pricing_tier.to_dict(),
+        'agreement': pricing_result.agreement.to_dict() if pricing_result.agreement else None,
+        'standard_price_per_jin': pricing_result.standard_price_per_jin,
+        'price_per_jin': pricing_result.price_per_jin,
+        'discount_per_jin': pricing_result.discount_per_jin,
+        'discount_amount': pricing_result.discount_amount,
+        'drying_fee': pricing_result.drying_fee if net_weight else None,
     })
 
 
@@ -200,15 +135,22 @@ def create_order():
 
     in_moisture = data['in_moisture']
     force_tier = data.get('force_tier', False)
+    fees_data = data.get('fees', [])
 
-    tier, agreement, price_per_jin, discount_amount, discount_per_jin = _calculate_price(
-        customer_id, net_weight, in_moisture, force_tier
+    fee_inputs = _fees_data_to_inputs(fees_data)
+    pricing_result = build_order_pricing_result(
+        customer_id=customer_id,
+        in_moisture=in_moisture,
+        net_weight=net_weight,
+        force_tier=force_tier,
+        fees_data=fee_inputs,
     )
-    if not tier:
+
+    if not pricing_result.pricing_tier:
         return jsonify({'error': f'含水量 {in_moisture}% 无匹配收费档位'}), 400
 
-    standard_price_per_jin = tier.price_per_jin
-    drying_fee = round(price_per_jin * net_weight, 2)
+    tier = pricing_result.pricing_tier
+    agreement = pricing_result.agreement
 
     order = DryingOrder(
         order_no=_generate_order_no(),
@@ -219,12 +161,12 @@ def create_order():
         in_moisture=in_moisture,
         pricing_tier_id=tier.id,
         agreement_id=agreement.id if agreement else None,
-        standard_price_per_jin=standard_price_per_jin,
-        price_per_jin=price_per_jin,
-        drying_fee=drying_fee,
-        misc_fee=0.0,
-        total_fee=drying_fee,
-        discount_amount=discount_amount,
+        standard_price_per_jin=pricing_result.standard_price_per_jin,
+        price_per_jin=pricing_result.price_per_jin,
+        drying_fee=pricing_result.drying_fee,
+        misc_fee=pricing_result.misc_fee,
+        total_fee=pricing_result.total_fee,
+        discount_amount=pricing_result.discount_amount,
         deposit_deducted=0.0,
         outstanding_amount=0.0,
         status=DryingOrder.STATUS_DRYING,
@@ -233,11 +175,8 @@ def create_order():
     db.session.add(order)
     db.session.flush()
 
-    fees_data = data.get('fees', [])
-    if fees_data:
-        misc_fee = _process_fees(order, fees_data, net_weight)
-        order.misc_fee = misc_fee
-        order.total_fee = round(drying_fee + misc_fee, 2)
+    if pricing_result.fee_items:
+        _persist_fee_items(order, pricing_result.fee_items)
 
     db.session.commit()
     return jsonify(order.to_dict(include_fees=True)), 201
@@ -257,12 +196,16 @@ def add_order_fee(order_id):
 
     data = request.get_json()
     fees_data = [data] if isinstance(data, dict) else data
-    misc_fee = _process_fees(order, fees_data, order.net_weight)
+    fee_inputs = _fees_data_to_inputs(fees_data)
+
+    fee_items, misc_fee = process_fee_items(fee_inputs, order.net_weight)
 
     order.misc_fee = round(order.misc_fee + misc_fee, 2)
     order.total_fee = round(order.drying_fee + order.misc_fee, 2)
     if order.is_charged:
         order.outstanding_amount = round(order.total_fee - order.deposit_deducted, 2)
+
+    _persist_fee_items(order, fee_items)
 
     db.session.commit()
     return jsonify(order.to_dict(include_fees=True))
@@ -303,41 +246,30 @@ def weigh_out(order_id):
     if out_moisture < 0 or out_moisture > 100:
         return jsonify({'error': '出仓含水率必须在0-100之间'}), 400
 
-    moisture_drop = round(order.in_moisture - out_moisture, 2)
+    loss_result = calculate_weight_loss(
+        net_weight=order.net_weight,
+        in_moisture=order.in_moisture,
+        out_weight=out_weight,
+        out_moisture=out_moisture,
+    )
 
-    warnings = []
-    if out_weight > order.net_weight:
-        weight_loss = 0.0
-        warnings.append(
-            f'异常：出仓重量({out_weight}斤)大于进仓净重({order.net_weight}斤)，'
-            f'可能是含水返潮或数据录入错误，损耗已按0计，请核实磅单数据'
-        )
-    else:
-        weight_loss = round(order.net_weight - out_weight, 2)
-
-    if moisture_drop < 0:
-        warnings.append(
-            f'异常：出仓含水率({out_moisture}%)高于进仓含水率({order.in_moisture}%)，'
-            f'降水幅度为负，请核实数据'
-        )
-
-    order.out_weight = out_weight
-    order.out_moisture = out_moisture
-    order.moisture_drop = moisture_drop
-    order.weight_loss = weight_loss
+    order.out_weight = loss_result.out_weight
+    order.out_moisture = loss_result.out_moisture
+    order.moisture_drop = loss_result.moisture_drop
+    order.weight_loss = loss_result.weight_loss
     order.out_time = datetime.utcnow()
     order.status = DryingOrder.STATUS_COMPLETED
 
-    if warnings:
+    if loss_result.warnings:
         existing_remark = order.remark or ''
-        warning_text = '\n'.join([f'[过磅异常] {datetime.utcnow().strftime("%Y-%m-%d %H:%M")} {w}' for w in warnings])
+        warning_text = '\n'.join([f'[过磅异常] {datetime.utcnow().strftime("%Y-%m-%d %H:%M")} {w}' for w in loss_result.warnings])
         order.remark = f'{existing_remark}\n{warning_text}'.strip() if existing_remark else warning_text
 
     db.session.commit()
 
     response = {
         **order.to_dict(include_fees=True),
-        'warnings': warnings
+        'warnings': loss_result.warnings
     }
     return jsonify(response)
 

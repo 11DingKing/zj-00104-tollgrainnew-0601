@@ -1,6 +1,7 @@
 from flask import Blueprint, request, jsonify
 from app import db
 from app.models import PricingTier
+from app.billing.order_pricing import resolve_pricing_tier
 
 pricing_bp = Blueprint('pricing', __name__)
 
@@ -67,11 +68,7 @@ def match_tier():
     moisture = request.args.get('moisture', type=float)
     if moisture is None:
         return jsonify({'error': '缺少 moisture 参数'}), 400
-    tier = PricingTier.query.filter(
-        PricingTier.is_active == True,
-        PricingTier.moisture_min <= moisture,
-        PricingTier.moisture_max >= moisture,
-    ).order_by(PricingTier.moisture_min.desc()).first()
+    tier = resolve_pricing_tier(moisture)
     if not tier:
         return jsonify({'error': f'含水量 {moisture}% 无匹配档位'}), 404
     return jsonify(tier.to_dict())
